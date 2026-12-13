@@ -53,11 +53,18 @@ async function safeEqual(a, b) {
   return diff === 0;
 }
 
+const bearer = (request) => /^Bearer (.+)$/.exec(request.headers.get("authorization") || "")?.[1] || null;
+
 async function authorized(request, env) {
   if (!env.DEVICE_KEY) return false;
-  const m = /^Bearer (.+)$/.exec(request.headers.get("authorization") || "");
-  if (!m) return false;
-  return safeEqual(m[1], env.DEVICE_KEY);
+  const key = bearer(request);
+  if (!key) return false;
+  return safeEqual(key, env.DEVICE_KEY);
+}
+
+async function sha256hex(s) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -191,10 +198,27 @@ export class VoiceSession {
     this.history = null;
   }
 
+  // Without a DEVICE_KEY secret, the first key a device presents is kept (as
+  // its SHA-256) and only that key is accepted afterwards. Clear it with
+  // `wrangler secret put DEVICE_KEY` (which then wins) or by deleting the DO.
+  async pairKey(key) {
+    if (!key || key.length < 32) return false;
+    const h = await sha256hex(key);
+    const stored = await this.state.storage.get("device_key_sha256");
+    if (!stored) {
+      await this.state.storage.put("device_key_sha256", h);
+      return true;
+    }
+    return safeEqual(h, stored);
+  }
+
   // Durable Object entry: upgrade and hand the server half to attach().
   async fetch(request) {
     if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return text("expected websocket", 426);
+    }
+    if (!this.env.DEVICE_KEY && !(await this.pairKey(bearer(request)))) {
+      return text("unauthorized\n", 401);
     }
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
@@ -658,7 +682,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/" && request.method === "GET") return text("m5-voice ok\n");
     if (url.pathname !== "/ws" || request.method !== "GET") return text("not found\n", 404);
-    if (!(await authorized(request, env))) return text("unauthorized\n", 401);
+    // With DEVICE_KEY set it is checked here; without it the Durable Object
+    // pairs with the first device key it sees (see VoiceSession.pairKey).
+    if (env.DEVICE_KEY && !(await authorized(request, env))) return text("unauthorized\n", 401);
     if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return text("expected websocket\n", 426);
     }

@@ -229,14 +229,24 @@ const summarize = (m) =>
   eq("no auth 401", (await worker.fetch(req("/ws", ws), env)).status, 401);
   eq("wrong key 401", (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer nope" }), env)).status, 401);
   eq("non-bearer 401", (await worker.fetch(req("/ws", { ...ws, authorization: "dev-key" }), env)).status, 401);
-  eq("missing DEVICE_KEY secret 401", (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer undefined" }), { ...env, DEVICE_KEY: undefined })).status, 401);
+  eq("no DEVICE_KEY secret: DO decides (pairing)", await (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer whatever" }), { ...env, DEVICE_KEY: undefined })).text(), "do-reached");
+  {
+    const s = new VoiceSession({ storage: fakeStorage() }, {});
+    const k1 = "a".repeat(64), k2 = "b".repeat(64);
+    eq("pair: short key refused", await s.pairKey("short"), false);
+    eq("pair: no key refused", await s.pairKey(null), false);
+    eq("pair: first key accepted", await s.pairKey(k1), true);
+    eq("pair: same key again", await s.pairKey(k1), true);
+    eq("pair: other key refused", await s.pairKey(k2), false);
+    eq("pair: only the hash stored", (await s.state.storage.get("device_key_sha256")).length, 64);
+  }
   eq("unknown path 404", (await worker.fetch(req("/nope"), env)).status, 404);
   eq("POST /ws 404", (await worker.fetch(req("/ws", ws, "POST"), env)).status, 404);
   eq("no upgrade header 426", (await worker.fetch(req("/ws", { authorization: "Bearer dev-key" }), env)).status, 426);
   eq("good key reaches DO", await (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer dev-key" }), env)).text(), "do-reached");
   eq("default device id core2", stubReqs[0].id, "core2");
   await worker.fetch(req("/ws?device=kitchen", { ...ws, authorization: "Bearer dev-key" }), env);
-  eq("?device= picks the DO", stubReqs[1].id, "kitchen");
+  eq("?device= picks the DO", stubReqs.at(-1).id, "kitchen");
 }
 
 // ================================================================ full realtime turn

@@ -62,12 +62,12 @@ Worker → Core2
    npx wrangler secret put MUSE_API_KEY
    ```
    Note the `https://m5-voice.<subdomain>.workers.dev` URL it prints.
-2. **Flash** the Core2:
+2. **Flash** the Core2 (pulls main, builds, finds the USB port, flashes):
    ```sh
-   cd voice
-   . ~/esp/esp-idf/export.sh
-   idf.py -p /dev/cu.usbserial-0237B08C flash
+   ~/Projects/m5/voice/flash.sh
    ```
+   With `--url wss://m5-voice.<subdomain>.workers.dev/ws` (and `--wifi <SSID>`)
+   it also does step 3.
 3. **Provision** over USB. Without `--key`, setup.py makes a device key,
    prints it once, and sends it to the Core2:
    ```sh

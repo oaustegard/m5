@@ -27,3 +27,6 @@ class_name = "VoiceSession"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["VoiceSession"]
+
+[observability]
+enabled = true

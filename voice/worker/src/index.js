@@ -71,6 +71,9 @@ async function sha256hex(s) {
 
 // ---------------------------------------------------------------- helpers
 
+// One JSON line per pipeline step, for Workers Logs. Never pass a key here.
+const vlog = (step, data = {}) => { try { console.log(JSON.stringify({ voice: step, ...data })); } catch {} };
+
 // Cuts streamed text into speakable sentences. push() returns the complete
 // sentences available so far; flush() returns the remainder. Deterministic:
 // a boundary is . ! or ? (plus closing quotes/brackets) followed by
@@ -269,6 +272,7 @@ export class VoiceSession {
 
   #fail(u, message) {
     if (u.dead) return;
+    vlog("error", { message: String(message).slice(0, 160), ms: Date.now() - (u.t0 || Date.now()) });
     this.#send(u, { type: "error", message: String(message).slice(0, 160) });
     this.#state(u, "idle");
     this.#abort(u, { silent: true });
@@ -351,12 +355,20 @@ export class VoiceSession {
     const u = this.utt;
     if (!u || u.dead || u.stopped) return;
     u.stopped = true;
+    u.t0 = Date.now();
+    {
+      const pcm = concat(u.pcm);
+      let peak = 0;
+      for (let i = 0; i + 1 < pcm.length; i += 2) { const v = Math.abs((pcm[i] | (pcm[i + 1] << 8)) << 16 >> 16); if (v > peak) peak = v; }
+      vlog("stop", { mode: u.mode, bytes: pcm.length, seconds: +(pcm.length / 32000).toFixed(2), peak });
+    }
     this.#state(u, "thinking");
     try {
       const userText = u.mode === "whisper" ? await this.#whisperAsr(u)
         : u.mode === "batch" ? await this.#batchAsr(u) : await this.#finishAsr(u);
       if (u.dead) return;
       u.userText = userText.trim();
+      vlog("transcript", { chars: u.userText.length, text: u.userText.slice(0, 80), ms: Date.now() - u.t0 });
       if (!u.userText) {
         this.#state(u, "idle");
         this.#abort(u, { silent: true });
@@ -573,6 +585,7 @@ export class VoiceSession {
       await sender;
       if (u.dead) return;
       this.#send(u, { type: "audio_end" });
+      vlog("done", { replyChars: u.reply.length, ms: Date.now() - u.t0 });
       this.#state(u, "idle");
       this.#abort(u, { silent: true });
     } catch (e) {
@@ -622,6 +635,7 @@ export class VoiceSession {
       if (u.dead) return;
       throw new Failure("language model unreachable: " + String(e?.message || e).slice(0, 80));
     }
+    vlog("llm_response", { status: resp.status, ms: Date.now() - u.t0 });
     if (!resp.ok) {
       let detail = "";
       try { detail = (await resp.text()).replace(/\s+/g, " ").slice(0, 100); } catch {}

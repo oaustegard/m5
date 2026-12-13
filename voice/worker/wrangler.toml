@@ -1,0 +1,25 @@
+name = "m5-voice"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+# Secrets (set with `wrangler secret put <NAME>`, never in this file):
+#   MUSE_API_KEY  Meta Muse API key (ASR + chat completions)
+#   DEVICE_KEY    shared secret the Core2 sends as `Authorization: Bearer <key>`
+
+[ai]
+binding = "AI"
+
+[vars]
+MUSE_MODEL = "muse-ember-1.1"
+REASONING_EFFORT = "low"
+TTS_SPEAKER = "asteria"
+# "realtime" streams audio to the ASR WebSocket; "batch" posts one WAV afterwards.
+ASR_MODE = "realtime"
+
+[[durable_objects.bindings]]
+name = "VOICE"
+class_name = "VoiceSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VoiceSession"]

@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,  Size
+# nvs sits where whatsapp/ keeps it, so saved WiFi carries over between the
+# two firmwares; nothing here reaches whatsapp/'s wakeys at 0x410000.
+nvs,      data, nvs,     0x9000,  0x6000
+phy_init, data, phy,     0xf000,  0x1000
+factory,  app,  factory, 0x10000, 3M

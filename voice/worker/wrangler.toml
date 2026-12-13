@@ -15,6 +15,10 @@ REASONING_EFFORT = "low"
 TTS_SPEAKER = "asteria"
 # "realtime" streams audio to the ASR WebSocket; "batch" posts one WAV afterwards.
 ASR_MODE = "realtime"
+# Used only when MUSE_API_KEY is unset: Ember goes through this AI Gateway's
+# custom provider (its stored Meta key), and speech goes to Whisper on Workers AI.
+AI_GATEWAY = "claude-and-friends"
+MUSE_PROVIDER = "custom-muse"
 
 [[durable_objects.bindings]]
 name = "VOICE"

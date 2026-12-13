@@ -523,5 +523,34 @@ const summarize = (m) =>
   eq("old socket's messages are ignored", dev2.json.length, 0);
 }
 
+// ================================================================ keyless: Whisper + AI Gateway BYOK
+
+{
+  const r = rig({ env: { MUSE_API_KEY: undefined } });
+  const ttsRun = r.ai.run.bind(r.ai);
+  const whisper = [];
+  r.ai.run = async (model, input, opts) => {
+    if (model === "@cf/openai/whisper-large-v3-turbo") { whisper.push(input); return { text: " hello keyless " }; }
+    return ttsRun(model, input, opts);
+  };
+  const gw = [];
+  r.ai.gateway = (id) => ({
+    run: async (req) => { gw.push({ id, req }); return new Response(sse(DELTAS), { status: 200 }); },
+  });
+  r.dev.say({ type: "start" });
+  r.dev.audio(mkBytes(3200, 7));
+  r.dev.say({ type: "stop" });
+  await until(() => r.dev.json.some((m) => m.type === "audio_end"), "keyless audio_end");
+  await until(() => r.dev.json.at(-1)?.state === "idle", "keyless idle");
+  eq("keyless: no direct Meta calls", r.calls.length, 0);
+  eq("keyless: whisper got a base64 wav", atob(whisper[0].audio).slice(0, 4), "RIFF");
+  check("keyless: final transcript from whisper", r.dev.json.some((m) => m.type === "transcript" && m.final && m.text === "hello keyless"));
+  eq("keyless: gateway id", gw[0].id, "claude-and-friends");
+  eq("keyless: provider/endpoint", [gw[0].req.provider, gw[0].req.endpoint], ["custom-muse", "chat/completions"]);
+  eq("keyless: model", gw[0].req.query.model, "muse-ember-1.1");
+  check("keyless: no Authorization header sent", !Object.keys(gw[0].req.headers).some((k) => k.toLowerCase() === "authorization"));
+  eq("keyless: reply text", r.dev.json.filter((m) => m.type === "reply").map((m) => m.text).join(""), ANSWER);
+}
+
 console.log(`ok: ${checks} checks`);
 check("at least 30 checks", checks >= 30);

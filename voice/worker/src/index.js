@@ -21,6 +21,8 @@ const ASR_REALTIME_URL = "https://api.meta.ai/v1/asr/realtime";
 const ASR_BATCH_URL = "https://api.meta.ai/v1/asr/transcribe";
 const CHAT_URL = "https://api.meta.ai/v1/chat/completions";
 const ASR_MODEL = "muse-voice-transcribe-1.0";
+const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+const DEFAULT_GATEWAY = "claude-and-friends"; // its custom provider "custom-muse" holds the Meta key
 const TTS_MODEL = "@cf/deepgram/aura-1";
 const SAMPLE_RATE = 16000;
 const AUDIO_CHUNK = 4096;
@@ -277,7 +279,7 @@ export class VoiceSession {
     if (bytes) {
       const u = this.utt;
       if (!u || u.dead || u.stopped) return;
-      if (u.mode === "batch") u.pcm.push(bytes.slice());
+      if (u.mode !== "realtime") u.pcm.push(bytes.slice());
       else if (u.asrOpen) this.#asrSend(u, bytes.slice());
       else u.pending.push(bytes.slice());
       return;
@@ -308,7 +310,8 @@ export class VoiceSession {
   #newUtt() {
     return {
       dead: false, stopped: false, state: null, ac: new AbortController(),
-      mode: this.env.ASR_MODE === "batch" ? "batch" : "realtime",
+      // Without a Meta key, speech goes to Whisper on Workers AI (no key needed).
+      mode: !this.env.MUSE_API_KEY ? "whisper" : this.env.ASR_MODE === "batch" ? "batch" : "realtime",
       pcm: [], pending: [], asr: null, asrOpen: false, asrReady: null,
       finals: [], curFinal: "", lastPartial: "", sentFinalText: null,
       asrDone: null, wakeAsr: null,
@@ -350,7 +353,8 @@ export class VoiceSession {
     u.stopped = true;
     this.#state(u, "thinking");
     try {
-      const userText = u.mode === "batch" ? await this.#batchAsr(u) : await this.#finishAsr(u);
+      const userText = u.mode === "whisper" ? await this.#whisperAsr(u)
+        : u.mode === "batch" ? await this.#batchAsr(u) : await this.#finishAsr(u);
       if (u.dead) return;
       u.userText = userText.trim();
       if (!u.userText) {
@@ -468,6 +472,26 @@ export class VoiceSession {
     return all;
   }
 
+  // ---- speech to text: Whisper on Workers AI (used when MUSE_API_KEY is unset)
+
+  async #whisperAsr(u) {
+    const pcm = concat(u.pcm);
+    if (!pcm.length) return "";
+    const wav = pcmToWav(pcm);
+    let bin = "";
+    for (let i = 0; i < wav.length; i += 0x8000) bin += String.fromCharCode(...wav.subarray(i, i + 0x8000));
+    let out;
+    try {
+      out = await this.env.AI.run(WHISPER_MODEL, { audio: btoa(bin), language: "en" });
+    } catch (e) {
+      if (u.dead) return "";
+      throw new Failure("speech recognition error: " + String(e?.message || e).slice(0, 80));
+    }
+    const t = String(out?.text ?? "").trim();
+    if (t) this.#send(u, { type: "transcript", text: t, final: true });
+    return t;
+  }
+
   // ---- speech to text: batch
 
   async #batchAsr(u) {
@@ -573,21 +597,38 @@ export class VoiceSession {
     };
     let resp;
     try {
-      resp = await this.fetchImpl(CHAT_URL, {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + env.MUSE_API_KEY,
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-        },
-        body: JSON.stringify(body),
-        signal: u.ac.signal,
-      });
-    } catch {
+      if (env.MUSE_API_KEY) {
+        resp = await this.fetchImpl(CHAT_URL, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + env.MUSE_API_KEY,
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: JSON.stringify(body),
+          signal: u.ac.signal,
+        });
+      } else {
+        // No key here: go through the AI Gateway, whose custom provider holds
+        // the Meta key (BYOK). The binding is pre-authenticated to the gateway.
+        resp = await env.AI.gateway(env.AI_GATEWAY || DEFAULT_GATEWAY).run({
+          provider: env.MUSE_PROVIDER || "custom-muse",
+          endpoint: "chat/completions",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          query: body,
+        });
+      }
+    } catch (e) {
       if (u.dead) return;
-      throw new Failure("language model unreachable");
+      throw new Failure("language model unreachable: " + String(e?.message || e).slice(0, 80));
     }
-    if (!resp.ok) throw new Failure(`language model error (${resp.status})`);
+    if (!resp.ok) {
+      let detail = "";
+      try { detail = (await resp.text()).replace(/\s+/g, " ").slice(0, 100); } catch {}
+      if (env.MUSE_API_KEY) detail = detail.split(env.MUSE_API_KEY).join("***");
+      detail = detail.replace(/\b(sk|ghp|xox[a-z])[-_][\w-]+/gi, "***");
+      throw new Failure(`language model error (${resp.status}) ${detail}`.trim());
+    }
     if (!resp.body) throw new Failure("language model sent no stream");
     const reader = resp.body.getReader();
     const dec = new TextDecoder();

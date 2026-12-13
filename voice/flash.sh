@@ -7,7 +7,7 @@
 #   PORT=/dev/cu.usbserial-XXXX voice/flash.sh       # another serial port
 #   voice/flash.sh --no-pull                         # skip git pull
 #
-# Needs ESP-IDF 5.4 in $IDF_PATH or ~/esp/esp-idf.
+# Uses ESP-IDF 5.4 in $IDF_PATH or ~/esp/esp-idf, and installs it there on first run.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -28,7 +28,16 @@ if [ "$pull" = 1 ]; then
 fi
 
 idf="${IDF_PATH:-$HOME/esp/esp-idf}"
-[ -f "$idf/export.sh" ] || { echo "ESP-IDF not found at $idf (set IDF_PATH)" >&2; exit 1; }
+if [ ! -f "$idf/export.sh" ]; then
+  # First run on this Mac: install ESP-IDF 5.4.4 (about 2 GB, 5-15 minutes).
+  echo "ESP-IDF not found at $idf; installing v5.4.4 there (one time, 5-15 min)..."
+  command -v git >/dev/null || { echo "git is missing: run xcode-select --install" >&2; exit 1; }
+  command -v python3 >/dev/null || { echo "python3 is missing: run xcode-select --install" >&2; exit 1; }
+  mkdir -p "$(dirname "$idf")"
+  git clone -b v5.4.4 --depth 1 --recursive --shallow-submodules \
+    https://github.com/espressif/esp-idf "$idf"
+  "$idf/install.sh" esp32
+fi
 # shellcheck disable=SC1091
 . "$idf/export.sh" >/dev/null
 

@@ -553,5 +553,33 @@ const summarize = (m) =>
   eq("keyless: reply text", r.dev.json.filter((m) => m.type === "reply").map((m) => m.text).join(""), ANSWER);
 }
 
+// --- gateway token: provider-native route, cf-aig-authorization ---
+{
+  const r = rig({ env: { MUSE_API_KEY: undefined, AIG_TOKEN: "aig-test-token" } });
+  const ttsRun = r.ai.run.bind(r.ai);
+  r.ai.run = async (model, input, opts) => {
+    if (model === "@cf/openai/whisper-large-v3-turbo") return { text: "hi token" };
+    return ttsRun(model, input, opts);
+  };
+  r.ai.gateway = (id) => ({ getUrl: async (p) => `https://gateway.ai.cloudflare.com/v1/acct/${id}/${p}/`, run: async () => { throw new Error("binding route used"); } });
+  const inner = r.session.fetchImpl;
+  r.session.fetchImpl = async (url, init = {}) => {
+    if (String(url).startsWith("https://gateway.ai.cloudflare.com/")) {
+      r.calls.push({ url: String(url), init });
+      return new Response(sse(DELTAS), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return inner(url, init);
+  };
+  r.dev.say({ type: "start" });
+  r.dev.audio(mkBytes(3200, 7));
+  r.dev.say({ type: "stop" });
+  await until(() => r.dev.json.some((m) => m.type === "audio_end"), "token audio_end");
+  const c = r.calls.find((x) => x.url.startsWith("https://gateway"));
+  eq("token: provider-native url", c?.url, "https://gateway.ai.cloudflare.com/v1/acct/claude-and-friends/custom-muse/chat/completions");
+  eq("token: cf-aig-authorization", c?.init.headers["cf-aig-authorization"], "Bearer aig-test-token");
+  check("token: no provider Authorization", !("Authorization" in (c?.init.headers || {})));
+  eq("token: reply text", r.dev.json.filter((m) => m.type === "reply").map((m) => m.text).join(""), ANSWER);
+}
+
 console.log(`ok: ${checks} checks`);
 check("at least 30 checks", checks >= 30);

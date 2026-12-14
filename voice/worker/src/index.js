@@ -648,6 +648,7 @@ export class VoiceSession {
       let detail = "";
       try { detail = (await resp.text()).replace(/\s+/g, " ").slice(0, 100); } catch {}
       if (env.MUSE_API_KEY) detail = detail.split(env.MUSE_API_KEY).join("***");
+      if (env.AIG_TOKEN) detail = detail.split(env.AIG_TOKEN).join("***");
       detail = detail.replace(/\b(sk|ghp|xox[a-z])[-_][\w-]+/gi, "***");
       throw new Failure(`language model error (${resp.status}) ${detail}`.trim());
     }
@@ -721,6 +722,23 @@ export class VoiceSession {
         query: body,
       }),
     };
+    if (env.AIG_TOKEN) {
+      // Provider-native endpoint with a gateway token: the route on which the
+      // gateway applies the stored Meta key (BYOK). Binding routes don't.
+      let url = await env.AI.gateway(gwId).getUrl(provider);
+      url = String(url).replace(/\/$/, "") + "/chat/completions";
+      const r = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          "cf-aig-authorization": "Bearer " + env.AIG_TOKEN,
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify(body),
+      });
+      vlog("gw_attempt", { name: "native_token", status: r.status, ok: r.ok });
+      return r;
+    }
     const order = this.gwMode ? [this.gwMode] : Object.keys(attempts);
     let last;
     for (const name of order) {

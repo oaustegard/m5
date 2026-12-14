@@ -62,6 +62,14 @@ Worker → Core2
    npx wrangler secret put MUSE_API_KEY
    ```
    Note the `https://m5-voice.<subdomain>.workers.dev` URL it prints.
+
+   Without `MUSE_API_KEY`, speech to text is Workers AI Whisper and Ember goes
+   through the AI Gateway `claude-and-friends`, whose custom provider `muse`
+   holds the Meta key. The gateway only applies a stored key on its
+   provider-native URL, so the Worker needs an AI Gateway token (permission
+   AI Gateway Run) as the secret `AIG_TOKEN`. The Workers AI binding routes
+   (`gateway().run`, `AI.run("custom-muse/…")`) skip the stored key and fail
+   with 502 code 2006.
 2. **Flash** the Core2 (pulls main, builds, finds the USB port, flashes):
    ```sh
    ~/Projects/m5/voice/flash.sh

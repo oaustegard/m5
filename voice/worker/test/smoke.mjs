@@ -531,6 +531,7 @@ const summarize = (m) =>
   const whisper = [];
   r.ai.run = async (model, input, opts) => {
     if (model === "@cf/openai/whisper-large-v3-turbo") { whisper.push(input); return { text: " hello keyless " }; }
+    if (model.startsWith("custom-muse/")) return new Response('{"success":false}', { status: 502 });
     return ttsRun(model, input, opts);
   };
   const gw = [];

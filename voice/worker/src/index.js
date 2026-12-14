@@ -635,12 +635,9 @@ export class VoiceSession {
       } else {
         // No key here: go through the AI Gateway, whose custom provider holds
         // the Meta key (BYOK). The binding is pre-authenticated to the gateway.
-        resp = await env.AI.gateway(env.AI_GATEWAY || DEFAULT_GATEWAY).run({
-          provider: env.MUSE_PROVIDER || "custom-muse",
-          endpoint: "chat/completions",
-          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-          query: body,
-        });
+        // The universal endpoint skipped the stored key once (byok null, 502
+        // 2006), so try the known shapes in order and keep the first that works.
+        resp = await this.#gatewayChat(body);
       }
     } catch (e) {
       if (u.dead) return;
@@ -653,6 +650,12 @@ export class VoiceSession {
       if (env.MUSE_API_KEY) detail = detail.split(env.MUSE_API_KEY).join("***");
       detail = detail.replace(/\b(sk|ghp|xox[a-z])[-_][\w-]+/gi, "***");
       throw new Failure(`language model error (${resp.status}) ${detail}`.trim());
+    }
+    if ((resp.headers?.get?.("content-type") || "").includes("application/json")) {
+      let j; try { j = await resp.json(); } catch { throw new Failure("language model sent bad JSON"); }
+      const c = j?.choices?.[0]?.message?.content;
+      if (typeof c === "string" && c) onDelta(c);
+      return;
     }
     if (!resp.body) throw new Failure("language model sent no stream");
     const reader = resp.body.getReader();
@@ -691,6 +694,54 @@ export class VoiceSession {
     } finally {
       try { await reader.cancel(); } catch {}
     }
+  }
+
+  async #gatewayChat(body) {
+    const env = this.env;
+    const gwId = env.AI_GATEWAY || DEFAULT_GATEWAY;
+    const provider = env.MUSE_PROVIDER || "custom-muse";
+    const { model, ...rest } = body;
+    const attempts = {
+      run_model: () => env.AI.run(provider + "/" + model, rest, {
+        gateway: { id: gwId }, returnRawResponse: true,
+      }),
+      universal_alias: () => env.AI.gateway(gwId).run({
+        provider, endpoint: "chat/completions",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream", "cf-aig-byok-alias": "default" },
+        query: body,
+      }),
+      universal_nostream: () => env.AI.gateway(gwId).run({
+        provider, endpoint: "chat/completions",
+        headers: { "Content-Type": "application/json", "cf-aig-byok-alias": "default" },
+        query: { ...body, stream: false },
+      }),
+      universal: () => env.AI.gateway(gwId).run({
+        provider, endpoint: "chat/completions",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        query: body,
+      }),
+    };
+    const order = this.gwMode ? [this.gwMode] : Object.keys(attempts);
+    let last;
+    for (const name of order) {
+      let r;
+      try { r = await attempts[name](); } catch (e) {
+        vlog("gw_attempt", { name, error: String(e?.message || e).slice(0, 200) });
+        continue;
+      }
+      if (r && typeof r.ok === "boolean" && r.ok) {
+        vlog("gw_attempt", { name, status: r.status, ok: true });
+        this.gwMode = name;
+        return r;
+      }
+      let detail = "";
+      try { detail = (await r.clone().text()).replace(/\s+/g, " ").slice(0, 300); } catch {}
+      vlog("gw_attempt", { name, status: r?.status, detail });
+      last = r;
+    }
+    this.gwMode = undefined;
+    if (last) return last;
+    throw new Error("every gateway route threw");
   }
 
   // Resolves to the sentence's raw PCM bytes.

@@ -152,9 +152,12 @@ function concat(parts) {
 }
 
 function toBytes(data) {
+  if (data == null || typeof data === "string") return null;
   if (data instanceof Uint8Array) return data;
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  // An ArrayBuffer from another realm fails instanceof; duck-type it.
+  if (typeof data.byteLength === "number" && typeof data.slice === "function") return new Uint8Array(data);
   return null;
 }
 
@@ -279,9 +282,15 @@ export class VoiceSession {
   }
 
   async #onDeviceMessage(data) {
+    if (data && typeof data !== "string" && typeof data.arrayBuffer === "function" && !(data instanceof ArrayBuffer)) {
+      data = await data.arrayBuffer(); // Blob
+    }
     const bytes = typeof data === "string" ? null : toBytes(data);
+    if (typeof data !== "string" && !bytes) vlog("unknown_frame", { type: typeof data, ctor: data?.constructor?.name });
     if (bytes) {
       const u = this.utt;
+      if (u && !u.frames) vlog("first_frame", { bytes: bytes.length, afterStartMs: Date.now() - u.tStart, dead: u.dead, stopped: u.stopped });
+      if (u) u.frames = (u.frames || 0) + 1;
       if (!u || u.dead || u.stopped) return;
       if (u.mode !== "realtime") u.pcm.push(bytes.slice());
       else if (u.asrOpen) this.#asrSend(u, bytes.slice());
@@ -326,6 +335,8 @@ export class VoiceSession {
   #start() {
     this.#abort(this.utt);
     const u = this.#newUtt();
+    u.tStart = Date.now();
+    vlog("start", {});
     this.utt = u;
     this.#state(u, "listening");
     if (u.mode === "realtime") {
@@ -360,7 +371,7 @@ export class VoiceSession {
       const pcm = concat(u.pcm);
       let peak = 0;
       for (let i = 0; i + 1 < pcm.length; i += 2) { const v = Math.abs((pcm[i] | (pcm[i + 1] << 8)) << 16 >> 16); if (v > peak) peak = v; }
-      vlog("stop", { mode: u.mode, bytes: pcm.length, seconds: +(pcm.length / 32000).toFixed(2), peak });
+      vlog("stop", { heldMs: Date.now() - u.tStart, frames: u.frames || 0, mode: u.mode, bytes: pcm.length, seconds: +(pcm.length / 32000).toFixed(2), peak });
     }
     this.#state(u, "thinking");
     try {

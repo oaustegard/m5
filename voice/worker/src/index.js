@@ -755,7 +755,9 @@ export default {
       return text("expected websocket\n", 426);
     }
     const device = url.searchParams.get("device") || "core2";
-    const stub = env.VOICE.get(env.VOICE.idFromName(device));
+    // DO_EPOCH picks a fresh Durable Object after a deploy: a live object can
+    // keep running the previous code while its device stays connected.
+    const stub = env.VOICE.get(env.VOICE.idFromName(device + (env.DO_EPOCH ? "@" + env.DO_EPOCH : "")));
     return stub.fetch(request);
   },
 };

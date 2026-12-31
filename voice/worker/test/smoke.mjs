@@ -6,6 +6,13 @@
 import assert from "node:assert/strict";
 import worker, { VoiceSession, SentenceSplitter, pcmToWav } from "../src/index.js";
 
+// Every line the worker logs, checked at the end for speech and keys.
+const logged = [];
+{
+  const print = console.log.bind(console);
+  console.log = (...a) => { logged.push(a.join(" ")); print(...a); };
+}
+
 let checks = 0;
 const check = (name, cond, extra) => {
   checks++;
@@ -229,23 +236,44 @@ const summarize = (m) =>
   eq("no auth 401", (await worker.fetch(req("/ws", ws), env)).status, 401);
   eq("wrong key 401", (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer nope" }), env)).status, 401);
   eq("non-bearer 401", (await worker.fetch(req("/ws", { ...ws, authorization: "dev-key" }), env)).status, 401);
-  eq("no DEVICE_KEY secret: DO decides (pairing)", await (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer whatever" }), { ...env, DEVICE_KEY: undefined })).text(), "do-reached");
   {
-    const s = new VoiceSession({ storage: fakeStorage() }, {});
+    // No DEVICE_KEY: the Durable Object answers from the hash it holds.
+    const open = { ...env, DEVICE_KEY: undefined };
+    const status = async (path, headers, e = open) => (await worker.fetch(req(path, { ...ws, ...headers }), e)).status;
     const k1 = "a".repeat(64), k2 = "b".repeat(64);
-    eq("pair: short key refused", await s.pairKey("short"), false);
-    eq("pair: no key refused", await s.pairKey(null), false);
-    eq("pair: first key accepted", await s.pairKey(k1), true);
-    eq("pair: same key again", await s.pairKey(k1), true);
-    eq("pair: other key refused", await s.pairKey(k2), false);
-    eq("pair: only the hash stored", (await s.state.storage.get("device_key_sha256")).length, 64);
+    const n = stubReqs.length;
+    eq("no DEVICE_KEY: unknown device name 401", await status("/ws?device=stranger", { authorization: "Bearer " + k1 }), 401);
+    eq("DEVICE_KEY: unknown device name 401, right key", await status("/ws?device=stranger", { authorization: "Bearer dev-key" }, env), 401);
+    eq("epoch suffix is not a device name", await status("/ws?device=core2@4", { authorization: "Bearer " + k1 }), 401);
+    eq("DEVICES replaces the default", await status("/ws", { authorization: "Bearer dev-key" }, { ...env, DEVICES: "kitchen" }), 401);
+    eq("no DEVICE_KEY: no key 401", await status("/ws", {}), 401);
+    eq("none of these reached a DO", stubReqs.length, n);
+    eq("no DEVICE_KEY: known name goes to the DO", await status("/ws", { authorization: "Bearer " + k1 }), 200);
+
+    const s = new VoiceSession({ storage: fakeStorage() }, {});
+    const doStatus = async (key) => (await s.fetch(req("/ws", { ...ws, ...(key ? { authorization: "Bearer " + key } : {}) }))).status;
+    eq("no key configured: DO 401", await doStatus(k1), 401);
+    eq("no key configured: same key again 401", await doStatus(k1), 401);
+    eq("no key configured: nothing is paired", s.state.storage.m.size, 0);
+
+    // SHA-256 of k1, as an earlier version stored it when it paired.
+    const h1 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(k1))), (b) => b.toString(16).padStart(2, "0")).join("");
+    await s.state.storage.put("device_key_sha256", h1);
+    eq("paired: its key accepted", await s.keyAccepted(k1), true);
+    eq("paired: wrong key 401", await doStatus(k2), 401);
+    eq("paired: no key 401", await doStatus(null), 401);
+    eq("paired: the hash itself is not a key", await doStatus(h1), 401);
+    eq("paired: hash unchanged", s.state.storage.m.get("device_key_sha256"), h1);
+
+    s.env = { DEVICE_KEY: k2 };
+    eq("DEVICE_KEY wins over the pairing", [await s.keyAccepted(k2), await s.keyAccepted(k1)], [true, false]);
   }
   eq("unknown path 404", (await worker.fetch(req("/nope"), env)).status, 404);
   eq("POST /ws 404", (await worker.fetch(req("/ws", ws, "POST"), env)).status, 404);
   eq("no upgrade header 426", (await worker.fetch(req("/ws", { authorization: "Bearer dev-key" }), env)).status, 426);
   eq("good key reaches DO", await (await worker.fetch(req("/ws", { ...ws, authorization: "Bearer dev-key" }), env)).text(), "do-reached");
   eq("default device id core2", stubReqs[0].id, "core2");
-  await worker.fetch(req("/ws?device=kitchen", { ...ws, authorization: "Bearer dev-key" }), env);
+  await worker.fetch(req("/ws?device=kitchen", { ...ws, authorization: "Bearer dev-key" }), { ...env, DEVICES: "core2, kitchen" });
   eq("?device= picks the DO", stubReqs.at(-1).id, "kitchen");
 }
 
@@ -579,6 +607,37 @@ const summarize = (m) =>
   eq("token: cf-aig-authorization", c?.init.headers["cf-aig-authorization"], "Bearer aig-test-token");
   check("token: no provider Authorization", !("Authorization" in (c?.init.headers || {})));
   eq("token: reply text", r.dev.json.filter((m) => m.type === "reply").map((m) => m.text).join(""), ANSWER);
+}
+
+// --- upstream errors that quote the request: shown to the device, not logged ---
+{
+  const quote = JSON.stringify({ error: { code: 2006, message: "bad input: What is the weather?" } });
+  const r = rig({ chat: () => new Response(quote, { status: 400 }) });
+  r.dev.say({ type: "start" });
+  await until(() => r.asrSockets.length, "asr socket");
+  r.dev.say({ type: "stop" });
+  await until(() => r.dev.json.some((m) => m.type === "error"), "llm error");
+  check("llm error: device sees the detail", /\(400\).*2006/.test(r.dev.json.find((m) => m.type === "error").message));
+
+  const g = rig({ env: { MUSE_API_KEY: undefined } });
+  g.ai.run = async (model) => {
+    if (model.startsWith("@cf/openai/whisper")) return { text: "What is the weather?" };
+    throw new Error("cannot run: What is the weather?");
+  };
+  g.ai.gateway = () => ({ run: async () => new Response(quote, { status: 502 }) });
+  g.dev.say({ type: "start" });
+  g.dev.audio(mkBytes(3200, 7));
+  g.dev.say({ type: "stop" });
+  await until(() => g.dev.json.some((m) => m.type === "error"), "gateway error");
+  check("gateway error: status and code logged", logged.some((l) => l.includes('"gw_attempt"') && l.includes('"status":502') && l.includes('"code":2006')));
+}
+
+// --- the logs hold no speech, answer or key ---
+{
+  check("logs: transcript length logged", logged.some((l) => /"voice":"transcript","chars":20,"ms":\d+}/.test(l)));
+  for (const s of ["weather", "batch words", "hello keyless", "hi token", "degrees", "Stay warm", "sk-secret-muse", "dev-key", "aig-test-token", "a".repeat(64), "b".repeat(64)]) {
+    check(`logs: no ${JSON.stringify(s.slice(0, 20))}`, !logged.some((l) => l.includes(s)), logged.find((l) => l.includes(s)));
+  }
 }
 
 console.log(`ok: ${checks} checks`);

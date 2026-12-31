@@ -1,10 +1,14 @@
 name = "m5-voice"
 main = "src/index.js"
 compatibility_date = "2026-09-01"
+workers_dev = true
+preview_urls = false
 
 # Secrets (set with `wrangler secret put <NAME>`, never in this file):
 #   MUSE_API_KEY  Meta Muse API key (ASR + chat completions)
-#   DEVICE_KEY    shared secret the Core2 sends as `Authorization: Bearer <key>`
+#   DEVICE_KEY    shared secret the Core2 sends as `Authorization: Bearer <key>`.
+#                 Unset, only the key already paired with the Core2 works.
+#   AIG_TOKEN     AI Gateway token, used when MUSE_API_KEY is unset
 
 [ai]
 binding = "AI"
@@ -19,6 +23,11 @@ ASR_MODE = "realtime"
 # custom provider (its stored Meta key), and speech goes to Whisper on Workers AI.
 AI_GATEWAY = "claude-and-friends"
 MUSE_PROVIDER = "custom-muse"
+# Device names accepted in ?device= (comma-separated); any other gets 401.
+DEVICES = "core2"
+# Part of the Durable Object's name. The Core2's key is paired in the object
+# "core2@4": with another value here, nobody gets in until DEVICE_KEY is set.
+DO_EPOCH = "4"
 
 [[durable_objects.bindings]]
 name = "VOICE"

@@ -43,6 +43,20 @@ Worker → Core2
 | `{"type":"audio_end"}` | no more audio for this answer |
 | `{"type":"error","message":"…"}` | something failed; shown on screen |
 
+### Who may connect
+
+The Worker answers 401 to everyone but the Core2. The device name (`?device=`,
+`core2` when absent) must be listed in the `DEVICES` variable. The key must
+match the `DEVICE_KEY` secret or, when that is unset, the key whose SHA-256 the
+device's Durable Object already holds. That hash dates from an earlier version
+that paired with the first key it saw; new keys are no longer paired. The
+object's name includes `DO_EPOCH`, so changing that variable drops the pairing.
+
+To give the Core2 a new key, do step 3 of the setup: once `DEVICE_KEY` is set
+it is the only key that works.
+
+The logs record lengths, timings and status codes, never what was said.
+
 ## Buttons
 
 | button | does |
@@ -100,7 +114,7 @@ costs well under a tenth of a cent, most of it the speech.
 
 ## Status
 
-The Worker passes 95 offline checks against fakes (`npm test`) and a
+The Worker passes its offline checks against fakes (`npm test`) and a
 `wrangler deploy --dry-run`; the firmware links (about 2.2 MB of the 3 MB
 app partition). Neither has met the real services or the real Core2 yet.
 Unverified: the realtime transcription event shapes, Aura's raw PCM output,

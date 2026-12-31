@@ -1,6 +1,8 @@
 name = "muninn-pager"
 main = "src/index.js"
 compatibility_date = "2026-09-01"
+workers_dev = true
+preview_urls = false
 
 # Fill in with the scheduled task's id (trig_...) once its API trigger exists.
 [vars]
@@ -13,3 +15,6 @@ class_name = "Pager"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Pager"]
+
+[observability]
+enabled = true

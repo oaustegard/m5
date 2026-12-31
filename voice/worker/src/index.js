@@ -10,7 +10,8 @@
 //      Deepgram Aura on Workers AI, sending the PCM back strictly in order.
 //
 // Secrets: MUSE_API_KEY, DEVICE_KEY. Vars: MUSE_MODEL, REASONING_EFFORT,
-// TTS_SPEAKER, ASR_MODE (realtime|batch). Binding: AI, VOICE.
+// TTS_SPEAKER, ASR_MODE (realtime|batch), DEVICES (accepted device names),
+// DO_EPOCH. Binding: AI, VOICE.
 //
 // Every upstream goes through a seam so tests can mock it: the DO calls
 // this.fetchImpl (default globalThis.fetch) and env.AI.run, and takes a
@@ -64,6 +65,10 @@ async function authorized(request, env) {
   return safeEqual(key, env.DEVICE_KEY);
 }
 
+// The names a device may give in ?device= (comma-separated in DEVICES). Any
+// other name is refused before a Durable Object is created for it.
+const deviceNames = (env) => (env.DEVICES || "core2").split(",").map((s) => s.trim()).filter(Boolean);
+
 async function sha256hex(s) {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -71,7 +76,8 @@ async function sha256hex(s) {
 
 // ---------------------------------------------------------------- helpers
 
-// One JSON line per pipeline step, for Workers Logs. Never pass a key here.
+// One JSON line per pipeline step, for Workers Logs. Never pass a key here, nor
+// anything that can hold what was said: no transcript, answer or upstream body.
 const vlog = (step, data = {}) => { try { console.log(JSON.stringify({ voice: step, ...data })); } catch {} };
 
 // Cuts streamed text into speakable sentences. push() returns the complete
@@ -190,7 +196,17 @@ class AsyncQueue {
   }
 }
 
-class Failure extends Error {} // carries a message that is safe to show the device
+// Carries a message that is safe to log and to show the device. detail is
+// upstream text, which can quote the request: the device gets it, the logs don't.
+class Failure extends Error {
+  constructor(message, detail = "") {
+    super(message);
+    this.detail = detail;
+  }
+}
+
+// The numeric error code in an upstream error body, for the logs.
+const errorCode = (body) => Number(/"code"\s*:\s*"?(\d{1,6})\b/.exec(body)?.[1]) || undefined;
 
 const wsText = (data) => (typeof data === "string" ? data : new TextDecoder().decode(data));
 
@@ -206,18 +222,21 @@ export class VoiceSession {
     this.history = null;
   }
 
-  // Without a DEVICE_KEY secret, the first key a device presents is kept (as
-  // its SHA-256) and only that key is accepted afterwards. Clear it with
-  // `wrangler secret put DEVICE_KEY` (which then wins) or by deleting the DO.
-  async pairKey(key) {
-    if (!key || key.length < 32) return false;
-    const h = await sha256hex(key);
+  // With a DEVICE_KEY secret only that key is accepted. Without one, only the
+  // key whose SHA-256 this object already holds, from when a new object kept the
+  // first key it saw (until 2026-12-31). Nothing writes that hash any more, so an
+  // object without one refuses everybody.
+  async keyAccepted(key) {
+    if (!key) return false;
+    if (this.env.DEVICE_KEY) return safeEqual(key, this.env.DEVICE_KEY);
     const stored = await this.state.storage.get("device_key_sha256");
     if (!stored) {
-      await this.state.storage.put("device_key_sha256", h);
-      return true;
+      vlog("refused", { reason: "no key configured" });
+      return false;
     }
-    return safeEqual(h, stored);
+    const ok = await safeEqual(await sha256hex(key), stored);
+    if (!ok) vlog("refused", { reason: "wrong key" });
+    return ok;
   }
 
   // Durable Object entry: upgrade and hand the server half to attach().
@@ -225,9 +244,7 @@ export class VoiceSession {
     if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return text("expected websocket", 426);
     }
-    if (!this.env.DEVICE_KEY && !(await this.pairKey(bearer(request)))) {
-      return text("unauthorized\n", 401);
-    }
+    if (!(await this.keyAccepted(bearer(request)))) return text("unauthorized\n", 401);
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
     this.attach(server);
@@ -273,10 +290,12 @@ export class VoiceSession {
     this.#send(u, { type: "state", state: s });
   }
 
-  #fail(u, message) {
+  #fail(u, err, fallback) {
     if (u.dead) return;
-    vlog("error", { message: String(message).slice(0, 160), ms: Date.now() - (u.t0 || Date.now()) });
-    this.#send(u, { type: "error", message: String(message).slice(0, 160) });
+    const known = err instanceof Failure;
+    const message = known ? err.message : fallback;
+    vlog("error", { message, ms: Date.now() - (u.t0 || Date.now()) });
+    this.#send(u, { type: "error", message: (known && err.detail ? message + " " + err.detail : message).slice(0, 160) });
     this.#state(u, "idle");
     this.#abort(u, { silent: true });
   }
@@ -341,7 +360,7 @@ export class VoiceSession {
     this.#state(u, "listening");
     if (u.mode === "realtime") {
       u.asrReady = this.#openAsr(u).catch((e) => {
-        this.#fail(u, e instanceof Failure ? e.message : "speech recognition unavailable");
+        this.#fail(u, e, "speech recognition unavailable");
       });
     }
   }
@@ -379,7 +398,7 @@ export class VoiceSession {
         : u.mode === "batch" ? await this.#batchAsr(u) : await this.#finishAsr(u);
       if (u.dead) return;
       u.userText = userText.trim();
-      vlog("transcript", { chars: u.userText.length, text: u.userText.slice(0, 80), ms: Date.now() - u.t0 });
+      vlog("transcript", { chars: u.userText.length, ms: Date.now() - u.t0 });
       if (!u.userText) {
         this.#state(u, "idle");
         this.#abort(u, { silent: true });
@@ -388,7 +407,7 @@ export class VoiceSession {
       await this.#answer(u);
     } catch (e) {
       if (u.dead) return;
-      this.#fail(u, e instanceof Failure ? e.message : "something went wrong");
+      this.#fail(u, e, "something went wrong");
     }
   }
 
@@ -508,7 +527,7 @@ export class VoiceSession {
       out = await this.env.AI.run(WHISPER_MODEL, { audio: btoa(bin), language: "en" });
     } catch (e) {
       if (u.dead) return "";
-      throw new Failure("speech recognition error: " + String(e?.message || e).slice(0, 80));
+      throw new Failure("speech recognition error", String(e?.message || e).slice(0, 80));
     }
     const t = String(out?.text ?? "").trim();
     if (t) this.#send(u, { type: "transcript", text: t, final: true });
@@ -602,7 +621,7 @@ export class VoiceSession {
     } catch (e) {
       q.close();
       if (u.dead) return;
-      this.#fail(u, e instanceof Failure ? e.message : "something went wrong");
+      this.#fail(u, e, "something went wrong");
     }
   }
 
@@ -641,7 +660,7 @@ export class VoiceSession {
       }
     } catch (e) {
       if (u.dead) return;
-      throw new Failure("language model unreachable: " + String(e?.message || e).slice(0, 80));
+      throw new Failure("language model unreachable", String(e?.message || e).slice(0, 80));
     }
     vlog("llm_response", { status: resp.status, ms: Date.now() - u.t0 });
     if (!resp.ok) {
@@ -650,7 +669,7 @@ export class VoiceSession {
       if (env.MUSE_API_KEY) detail = detail.split(env.MUSE_API_KEY).join("***");
       if (env.AIG_TOKEN) detail = detail.split(env.AIG_TOKEN).join("***");
       detail = detail.replace(/\b(sk|ghp|xox[a-z])[-_][\w-]+/gi, "***");
-      throw new Failure(`language model error (${resp.status}) ${detail}`.trim());
+      throw new Failure(`language model error (${resp.status})`, detail);
     }
     if ((resp.headers?.get?.("content-type") || "").includes("application/json")) {
       let j; try { j = await resp.json(); } catch { throw new Failure("language model sent bad JSON"); }
@@ -744,7 +763,7 @@ export class VoiceSession {
     for (const name of order) {
       let r;
       try { r = await attempts[name](); } catch (e) {
-        vlog("gw_attempt", { name, error: String(e?.message || e).slice(0, 200) });
+        vlog("gw_attempt", { name, error: e?.name || "Error" });
         continue;
       }
       if (r && typeof r.ok === "boolean" && r.ok) {
@@ -753,8 +772,8 @@ export class VoiceSession {
         return r;
       }
       let detail = "";
-      try { detail = (await r.clone().text()).replace(/\s+/g, " ").slice(0, 300); } catch {}
-      vlog("gw_attempt", { name, status: r?.status, detail });
+      try { detail = await r.clone().text(); } catch {}
+      vlog("gw_attempt", { name, status: r?.status, code: errorCode(detail) });
       last = r;
     }
     this.gwMode = undefined;
@@ -817,15 +836,19 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/" && request.method === "GET") return text("m5-voice ok\n");
     if (url.pathname !== "/ws" || request.method !== "GET") return text("not found\n", 404);
-    // With DEVICE_KEY set it is checked here; without it the Durable Object
-    // pairs with the first device key it sees (see VoiceSession.pairKey).
-    if (env.DEVICE_KEY && !(await authorized(request, env))) return text("unauthorized\n", 401);
+    const device = url.searchParams.get("device") || "core2";
+    if (!deviceNames(env).includes(device)) {
+      vlog("refused", { reason: "unknown device" });
+      return text("unauthorized\n", 401);
+    }
+    // With DEVICE_KEY set the key is checked here; without it the Durable Object
+    // checks the hash it holds (see VoiceSession.keyAccepted).
+    if (env.DEVICE_KEY ? !(await authorized(request, env)) : !bearer(request)) return text("unauthorized\n", 401);
     if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return text("expected websocket\n", 426);
     }
-    const device = url.searchParams.get("device") || "core2";
-    // DO_EPOCH picks a fresh Durable Object after a deploy: a live object can
-    // keep running the previous code while its device stays connected.
+    // DO_EPOCH is part of the object's name. Changing it leaves the stored key
+    // hash and conversation behind, so set DEVICE_KEY first or nobody gets in.
     const stub = env.VOICE.get(env.VOICE.idFromName(device + (env.DO_EPOCH ? "@" + env.DO_EPOCH : "")));
     return stub.fetch(request);
   },
